@@ -19,6 +19,7 @@ import de.kalypzo.agora.proto.v1.Sort;
 import de.kalypzo.agora.proto.v1.StoreDoc;
 import de.kalypzo.agora.proto.v1.VersionsRequest;
 import de.kalypzo.agora.proto.v1.VersionsResponse;
+import de.kalypzo.agora.sql.FieldExpr;
 import de.kalypzo.agora.sql.PredicateSql;
 import de.kalypzo.agora.sql.SortSql;
 import de.kalypzo.agora.sql.SqlFragment;
@@ -106,10 +107,14 @@ public final class ReadService {
         try (Connection c = ds.getConnection()) {
             switch (target.getTargetCase()) {
                 case PLAYERS -> {
-                    SqlFragment sql = playerQuerySql(spec, limit);
-                    List<UUID> hits = new ArrayList<>();
-                    try (PreparedStatement ps = prepare(c, sql.sql(), sql.params()); ResultSet rs = ps.executeQuery()) {
-                        while (rs.next()) hits.add(rs.getObject(1, UUID.class));
+                    List<UUID> hits = ranking(c, spec, limit);
+                    if (hits == null) {
+                        SqlFragment sql = playerQuerySql(spec, limit);
+                        hits = new ArrayList<>();
+                        try (PreparedStatement ps = prepare(c, sql.sql(), sql.params());
+                                ResultSet rs = ps.executeQuery()) {
+                            while (rs.next()) hits.add(rs.getObject(1, UUID.class));
+                        }
                     }
                     Map<UUID, List<Row>> rows = playerRows(c, hits);
                     for (UUID id : hits) {
@@ -142,6 +147,49 @@ public final class ReadService {
         SqlFragment order = SortSql.orderBy(from::aliasFor, spec.getSortList(), "p0.player");
         return SqlFragment.concat(
                 SqlFragment.of("SELECT p0.player "),
+                from.fromWhere(),
+                SqlFragment.of(" "),
+                order,
+                SqlFragment.of(" LIMIT " + limit + " OFFSET " + spec.getOffset()));
+    }
+
+    /**
+     * A ranking (#11): the page of {@link #rankedPlayerQuerySql}, or {@code null} if that query does not apply or
+     * cannot prove its page. The page is proven when it is full and its last row is strictly ahead of the default:
+     * every player without a row in the namespace has the default (E9) and so ranks behind the whole page.
+     */
+    private static List<UUID> ranking(Connection c, QuerySpec spec, int limit) throws SQLException {
+        SqlFragment sql = rankedPlayerQuerySql(spec, limit);
+        if (sql == null) return null;
+        List<UUID> hits = new ArrayList<>();
+        boolean lastAhead = false;
+        try (PreparedStatement ps = prepare(c, sql.sql(), sql.params()); ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                hits.add(rs.getObject(1, UUID.class));
+                lastAhead = rs.getBoolean(2);
+            }
+        }
+        return hits.size() == limit && lastAhead ? hits : null;
+    }
+
+    /**
+     * A PLAYERS query sorted by one field descending, read from the field's namespace rows: {@code player, ahead}
+     * in the order of the declared index ({@code <expr> DESC NULLS LAST, player}), where {@code ahead} says whether
+     * the row sorts strictly before the default. Players without a row in that namespace are left out, so the result
+     * is only valid as {@link #ranking} checks it. {@code null} for any other sort (public so the index tests can
+     * EXPLAIN it).
+     */
+    public static SqlFragment rankedPlayerQuerySql(QuerySpec spec, int limit) {
+        if (spec.getSortCount() != 1 || !spec.getSort(0).getDescending()) return null;
+        FieldSpec f = spec.getSort(0).getField();
+        if (f.getNamespace().equals(PANTHEON)) return null;
+        PlayerFrom from = PlayerFrom.of(spec.getWhereList(), spec.getSortList(), f.getNamespace());
+        String row = from.aliasFor(f);
+        SqlFragment order = SortSql.orderBy(from::aliasFor, spec.getSortList(), row + ".player");
+        return SqlFragment.concat(
+                SqlFragment.of("SELECT " + row + ".player, "),
+                FieldExpr.aheadOfDefault(row, f),
+                SqlFragment.of(" "),
                 from.fromWhere(),
                 SqlFragment.of(" "),
                 order,
@@ -350,22 +398,33 @@ public final class ReadService {
 
     /**
      * {@code FROM pantheon_player p0 LEFT JOIN pantheon_player p_<ns> ON … WHERE p0.namespace = 'pantheon' AND …}
-     * with one join per namespace used in conditions or sorts (E9, R4 literals).
+     * with one join per namespace used in conditions or sorts (E9, R4 literals). With another base namespace the
+     * rows of that namespace drive the query and the pantheon row is joined in (inner: E9 needs it).
      */
     private record PlayerFrom(SqlFragment fromWhere, Function<FieldSpec, String> aliases) {
 
         static PlayerFrom of(List<Condition> where, List<Sort> sort) {
+            return of(where, sort, PANTHEON);
+        }
+
+        static PlayerFrom of(List<Condition> where, List<Sort> sort, String base) {
             Set<String> ns = new LinkedHashSet<>();
             for (Condition c : where) ns.add(c.getField().getNamespace());
             for (Sort s : sort) ns.add(s.getField().getNamespace());
             ns.remove(PANTHEON);
-            StringBuilder sb = new StringBuilder("FROM pantheon_player p0");
+            ns.remove(base);
+            String b = base.equals(PANTHEON) ? "p0" : "p_" + SqlLiteral.fieldName(base);
+            StringBuilder sb = new StringBuilder("FROM pantheon_player ").append(b);
+            if (!base.equals(PANTHEON)) {
+                sb.append(" JOIN pantheon_player p0 ON p0.player = ").append(b).append(".player AND p0.namespace = ")
+                        .append(SqlLiteral.namespace(PANTHEON));
+            }
             for (String n : ns) {
                 sb.append(" LEFT JOIN pantheon_player p_").append(n).append(" ON p_").append(n)
-                        .append(".player = p0.player AND p_").append(n).append(".namespace = ")
+                        .append(".player = ").append(b).append(".player AND p_").append(n).append(".namespace = ")
                         .append(SqlLiteral.namespace(n));
             }
-            sb.append(" WHERE p0.namespace = ").append(SqlLiteral.namespace(PANTHEON));
+            sb.append(" WHERE ").append(b).append(".namespace = ").append(SqlLiteral.namespace(base));
             Function<FieldSpec, String> aliases =
                     f -> f.getNamespace().equals(PANTHEON) ? "p0" : "p_" + f.getNamespace();
             List<SqlFragment> parts = new ArrayList<>();

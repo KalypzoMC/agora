@@ -51,9 +51,10 @@ import org.slf4j.LoggerFactory;
 /**
  * The write RPCs over Postgres (agora.md §5 "Bedingte und atomare Operationen", "Idempotenz", §7).
  *
- * <p>Every call runs in <b>one</b> transaction: claim the idempotency key (a replay returns the stored result), write,
- * store the result, commit, and only then hand every changed row to the {@link ChangePublisher} with the request's key
- * (E4). A failed condition rolls back and is <b>not</b> stored (Apply, Transfer); every other outcome is.
+ * <p>Every call runs in <b>one</b> transaction: write, claim the idempotency key together with the result (a key that
+ * is already stored rolls the write back and replays the stored result), commit, and only then hand every changed row
+ * to the {@link ChangePublisher} with the request's key (E4). A failed condition rolls back and is <b>not</b> stored
+ * (Apply, Transfer); every other outcome is. Claiming last saves a round trip per write (#13).
  *
  * <p>Rows are written in a fixed order (Apply: namespace ascending; Transfer: {@link RowRef} as string in UTF-8 byte
  * order, like {@code COLLATE "C"}), so writes
@@ -249,7 +250,11 @@ public final class WriteService {
         Outcome<R> run(Tx tx) throws SQLException;
     }
 
-    /** Claims the key, runs the body, stores the result, commits, then publishes. */
+    /**
+     * Runs the body, claims the key with the result, commits, then publishes. A replay runs the body as well and rolls
+     * it back once the key turns out to be stored. Every outcome but a commit first looks the key up, so a replay whose
+     * write would now fail (a withdraw without the funds, an inc that overflows) still answers the stored result.
+     */
     private <R extends Message> R run(String rpc, String key, Message.Builder replayBuilder, Body<R> body)
             throws SQLException {
         List<DocChanged> changes = new ArrayList<>();
@@ -257,18 +262,27 @@ public final class WriteService {
         try (Connection c = ds.getConnection()) {
             c.setAutoCommit(false);
             try {
-                Idempotency.Stored stored = Idempotency.claim(c, key);
-                if (stored != null) {
-                    c.rollback();
-                    return Idempotency.replay(stored, key, rpc, replayBuilder);
+                Outcome<R> outcome;
+                try {
+                    outcome = body.run(new Tx(c, key, changes));
+                } catch (SQLException | RuntimeException e) {
+                    rollbackQuietly(c);
+                    R stored = storedResult(c, rpc, key, replayBuilder, e);
+                    if (stored != null) return stored;
+                    throw e;
                 }
-                Tx tx = new Tx(c, key, changes);
-                Outcome<R> outcome = body.run(tx);
                 if (!outcome.commit()) {
                     c.rollback();
-                    return outcome.response();
+                    R stored = storedResult(c, rpc, key, replayBuilder, null);
+                    return stored != null ? stored : outcome.response();
                 }
-                Idempotency.record(c, key, rpc, (Message) outcome.response());
+                if (!Idempotency.store(c, key, rpc, (Message) outcome.response())) {
+                    c.rollback();
+                    R stored = storedResult(c, rpc, key, replayBuilder, null);
+                    // deleted by the cleanup in between: transient, the client retries
+                    if (stored == null) throw new SQLTransientException("idempotency key vanished", "40001");
+                    return stored;
+                }
                 c.commit();
                 response = outcome.response();
             } catch (SQLException e) {
@@ -294,6 +308,23 @@ public final class WriteService {
             }
         }
         return response;
+    }
+
+    /**
+     * The stored result of the key (after a rollback), or {@code null}. If the lookup itself fails while another
+     * failure is already on its way, that failure wins and carries the lookup's as suppressed.
+     */
+    private static <R extends Message> R storedResult(
+            Connection c, String rpc, String key, Message.Builder replayBuilder, Exception failure) throws SQLException {
+        Idempotency.Stored stored;
+        try {
+            stored = Idempotency.lookup(c, key);
+        } catch (SQLException e) {
+            if (failure == null) throw e;
+            failure.addSuppressed(e);
+            return null;
+        }
+        return stored == null ? null : Idempotency.replay(stored, key, rpc, replayBuilder);
     }
 
     private static void rollbackQuietly(Connection c) {
@@ -384,14 +415,18 @@ public final class WriteService {
                     return rs.next() ? null : RowWrite.UNMET;
                 }
             }
-            // A missing row is inserted with its computed data in one statement (R43). The conflict target is the
-            // primary key only, so a violated unique index raises 23505 (ALREADY_EXISTS) instead of being swallowed.
-            // If the conditions do not hold for an empty row, a missing row is never created (the UPDATE below then
-            // finds no row: UNMET).
-            if (w.conditions().isEmpty() || holdsOnEmptyRow(w)) {
-                try (PreparedStatement ps = prepare(w.insert()); ResultSet rs = ps.executeQuery()) {
-                    if (rs.next()) return changed(w.ref(), rs.getString(1), rs.getLong(2));
+            // The conflict target is the primary key only, so a violated unique index raises 23505
+            // (ALREADY_EXISTS) instead of being swallowed. Without conditions: one upsert (#13).
+            if (w.conditions().isEmpty()) {
+                try (PreparedStatement ps = prepare(w.upsert()); ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    return changed(w.ref(), rs.getString(1), rs.getLong(2));
                 }
+            }
+            // A missing row is inserted with its computed data (R43), but only if the conditions hold for it as an
+            // empty row; otherwise it is never created (the UPDATE below then finds no row: UNMET).
+            try (PreparedStatement ps = prepare(w.insert()); ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) return changed(w.ref(), rs.getString(1), rs.getLong(2));
             }
             SqlFragment update = SqlFragment.concat(
                     SqlFragment.of("UPDATE " + w.table() + " AS t SET data = "),
@@ -403,15 +438,6 @@ public final class WriteService {
             try (PreparedStatement ps = prepare(update); ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) return RowWrite.UNMET;
                 return changed(w.ref(), rs.getString(1), rs.getLong(2));
-            }
-        }
-
-        /** Whether the row's conditions hold for a row that does not exist yet (empty data, defaults apply). */
-        private boolean holdsOnEmptyRow(RowWrite w) throws SQLException {
-            SqlFragment check = SqlFragment.concat(
-                    SqlFragment.of("SELECT 1 FROM (SELECT '{}'::jsonb AS data) AS t WHERE "), w.where());
-            try (PreparedStatement ps = prepare(check); ResultSet rs = ps.executeQuery()) {
-                return rs.next();
             }
         }
 
@@ -458,29 +484,49 @@ public final class WriteService {
         }
 
         /**
-         * {@code INSERT … SELECT <key>, <data computed over '{}'> … ON CONFLICT (<primary key>) DO NOTHING
-         * RETURNING data::text, version}: no row back means the row already exists.
+         * {@code INSERT … SELECT <key>, <data computed over '{}'> FROM (SELECT '{}'::jsonb AS data) AS t
+         * [WHERE <conditions>] ON CONFLICT (<primary key>) DO NOTHING RETURNING data::text, version}: no row back
+         * means the row already exists or the conditions do not hold for an empty row.
          */
         SqlFragment insert() {
-            SqlFragment head;
-            String target;
+            return SqlFragment.concat(
+                    head(),
+                    data,
+                    SqlFragment.of(" FROM (SELECT '{}'::jsonb AS data) AS t"),
+                    conditions.isEmpty() ? SqlFragment.of("") : SqlFragment.concat(SqlFragment.of(" WHERE "), where),
+                    SqlFragment.of(" ON CONFLICT " + conflictTarget() + " DO NOTHING RETURNING data::text, version"));
+        }
+
+        /**
+         * {@code INSERT … ON CONFLICT (<primary key>) DO UPDATE SET data = <data over the stored row>, …}. The data
+         * expression reads a bare {@code data}, which in {@code DO UPDATE} would be ambiguous with {@code excluded}, so
+         * it is evaluated in a subquery over the stored row.
+         */
+        SqlFragment upsert() {
+            return SqlFragment.concat(
+                    head(),
+                    data,
+                    SqlFragment.of(" FROM (SELECT '{}'::jsonb AS data) AS s ON CONFLICT " + conflictTarget()
+                            + " DO UPDATE SET data = (SELECT "),
+                    data,
+                    SqlFragment.of(" FROM (SELECT r.data AS data) AS cur), version = nextval('pantheon_version'),"
+                            + " updated_at = now() RETURNING data::text, version"));
+        }
+
+        private String conflictTarget() {
+            return ref.hasPlayerRow() ? "(player, namespace)" : "(store, id)";
+        }
+
+        private SqlFragment head() {
             if (ref.hasPlayerRow()) {
-                head = SqlFragment.concat(
-                        SqlFragment.of("INSERT INTO pantheon_player (player, namespace, data) SELECT ?, ",
+                return SqlFragment.concat(
+                        SqlFragment.of("INSERT INTO pantheon_player AS r (player, namespace, data) SELECT ?, ",
                                 UUID.fromString(ref.getPlayerRow().getPlayer())),
                         SqlFragment.of("?, ", ref.getPlayerRow().getNamespace()));
-                target = "(player, namespace)";
-            } else {
-                head = SqlFragment.concat(
-                        SqlFragment.of("INSERT INTO pantheon_doc (store, id, data) SELECT ?, ", ref.getStoreDoc().getStore()),
-                        SqlFragment.of("?, ", ref.getStoreDoc().getId()));
-                target = "(store, id)";
             }
             return SqlFragment.concat(
-                    head,
-                    data,
-                    SqlFragment.of(" FROM (SELECT '{}'::jsonb AS data) AS s ON CONFLICT " + target
-                            + " DO NOTHING RETURNING data::text, version"));
+                    SqlFragment.of("INSERT INTO pantheon_doc AS r (store, id, data) SELECT ?, ", ref.getStoreDoc().getStore()),
+                    SqlFragment.of("?, ", ref.getStoreDoc().getId()));
         }
     }
 

@@ -546,6 +546,81 @@ class TimelineServiceTest {
                 .containsExactlyInAnyOrder("20261126", "20261127");
     }
 
+    static String plan(TimelineService.Query q) throws SQLException {
+        StringBuilder plan = new StringBuilder();
+        try (Connection c = ds.getConnection();
+                PreparedStatement ps = c.prepareStatement("EXPLAIN (ANALYZE, COSTS OFF) " + q.sql())) {
+            q.bind(c, ps);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) plan.append(rs.getString(1)).append('\n');
+            }
+        }
+        return plan.toString();
+    }
+
+    /**
+     * #12: player and target are read as two index-ordered branches, so the newest page needs neither planner
+     * statistics nor a sort over every entry of the range (a fresh partition used a BitmapOr and sorted all).
+     */
+    @Test
+    void timelineReadsBothIndexesInOrderWithAndWithoutStatistics() throws Exception {
+        try (Connection c = ds.getConnection(); var st = c.createStatement()) {
+            st.execute("INSERT INTO pantheon_audit (id, player, target, server, action) SELECT "
+                    + "(lpad(to_hex(" + millis(NOW.minusSeconds(3600)) + " + g), 12, '0') || '7000' || '8'"
+                    + " || lpad(to_hex(g), 15, '0'))::uuid, '" + PLAYER + "', CASE WHEN g % 10 = 0 THEN '"
+                    + OTHER + "'::uuid END, 's', 'x:y' FROM generate_series(1, 50000) g");
+        }
+        TimelineService.Query q = new TimelineService(new AuditStore(ds), ds, CLOCK).query(request(PLAYER).build(), null);
+        for (boolean analyzed : List.of(false, true)) {
+            if (analyzed) {
+                try (Connection c = ds.getConnection(); var st = c.createStatement()) {
+                    st.execute("ANALYZE pantheon_audit");
+                }
+            }
+            String plan = plan(q);
+            int mostRows = 0;
+            Matcher m = Pattern.compile("actual time=\\S+ rows=(\\d+)").matcher(plan);
+            while (m.find()) mostRows = Math.max(mostRows, Integer.parseInt(m.group(1)));
+            // a page is 100 entries; the old OR query read (and sorted) all 50 000 of the fresh partition
+            assertThat(mostRows).as("analyzed=" + analyzed + "\n" + plan).isLessThanOrEqualTo(200);
+            assertThat(plan).as("analyzed=" + analyzed).contains("Merge Append").doesNotContain("BitmapOr");
+        }
+    }
+
+    @Test
+    void entryTargetingItsOwnPlayerAppearsOnce() throws Exception {
+        AuditEntry.Builder self = entry(NOW.minusSeconds(10), PLAYER, "shop:buy").setTarget(bytes(PLAYER));
+        AuditEntry.Builder older = entry(NOW.minusSeconds(20), PLAYER, "shop:buy");
+        insert(self, older);
+
+        assertThat(ids(stub.timeline(request(PLAYER).build())))
+                .containsExactly(uuid(self.getId()), uuid(older.getId()));
+    }
+
+    @Test
+    void cursorPagesOverPlayerAndTargetEntries() throws Exception {
+        List<AuditEntry.Builder> all = new ArrayList<>();
+        for (int i = 0; i < 700; i++) {
+            Instant at = NOW.minusMillis(10_000 - i);
+            // every third entry is someone else's, aimed at the player
+            all.add(i % 3 == 0 ? entry(at, OTHER, "pantheon:private_message").setTarget(bytes(PLAYER))
+                    : entry(at, PLAYER, "shop:buy"));
+        }
+        all.add(entry(NOW.minusMillis(5_000), OTHER, "pantheon:chat")); // not the player's
+        insert(all.toArray(AuditEntry.Builder[]::new));
+        List<UUID> expected = new ArrayList<>(all.subList(0, 700).stream().map(e -> uuid(e.getId())).toList());
+        expected.sort(java.util.Comparator.reverseOrder());
+
+        List<UUID> seen = new ArrayList<>();
+        TimelineResponse page = stub.timeline(request(PLAYER).setLimit(300).build());
+        while (true) {
+            seen.addAll(ids(page));
+            if (!page.hasCursor()) break;
+            page = stub.timeline(request(PLAYER).setLimit(300).setCursor(page.getCursor()).build());
+        }
+        assertThat(seen).isEqualTo(expected);
+    }
+
     /** A clock the test moves forward between pages. */
     static final class MovingClock extends Clock {
         final java.util.concurrent.atomic.AtomicReference<Instant> now;

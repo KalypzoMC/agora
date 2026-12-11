@@ -209,6 +209,60 @@ class IndexServiceTest {
         assertThat(strings("SELECT 1 FROM pantheon_index")).hasSize(1);
     }
 
+    /** #23: two CONCURRENTLY builds on one table wait for each other and Postgres aborts one as a deadlock. */
+    @Test
+    void concurrentDeclarationsOnOneTableBothReady() throws Exception {
+        exec("INSERT INTO pantheon_doc(store, id, data) SELECT 'lobby:clans', g::text, "
+                + "jsonb_build_object('x', g, 'y', g % 97) FROM generate_series(1, 200000) g");
+        CompletableFuture<String> x = service.declare(store("lobby:clans", field("lobby", "x", ScalarType.LONG, lv(0)), false));
+        CompletableFuture<String> y = service.declare(store("lobby:clans", field("lobby", "y", ScalarType.LONG, lv(0)), false));
+        assertThat(name(x)).isEqualTo("pantheon_doc_lobby_clans_x");
+        assertThat(name(y)).isEqualTo("pantheon_doc_lobby_clans_y");
+        assertThat(strings("SELECT status FROM pantheon_index ORDER BY name")).containsExactly("ready", "ready");
+    }
+
+    /** #23: builds run one at a time, but a declaration of a ready index does not queue behind a running build. */
+    @Test
+    void readyIndexAnswersWhileAnotherBuildWaits() throws Exception {
+        IndexDeclaration ready = store("lobby:clans", field("lobby", "x", ScalarType.LONG, lv(0)), false);
+        name(service.declare(ready));
+        CompletableFuture<String> blocked;
+        try (Connection writer = ds.getConnection()) {
+            // an open writing transaction: CREATE INDEX CONCURRENTLY waits for it before it can finish
+            writer.setAutoCommit(false);
+            try (Statement s = writer.createStatement()) {
+                s.execute("INSERT INTO pantheon_doc(store, id) VALUES ('lobby:clans', 'open')");
+            }
+            blocked = service.declare(store("lobby:clans", field("lobby", "y", ScalarType.LONG, lv(0)), false));
+            Thread.sleep(300); // let the build start and wait
+            assertThat(blocked).isNotDone();
+            assertThat(service.declare(ready).get(3, TimeUnit.SECONDS)).isEqualTo("pantheon_doc_lobby_clans_x");
+            writer.rollback();
+        }
+        assertThat(name(blocked)).isEqualTo("pantheon_doc_lobby_clans_y");
+    }
+
+    /** Builds queued behind a running one are dropped on close; their declarations still get an answer. */
+    @Test
+    void closeAnswersQueuedDeclarations() throws Exception {
+        try (Connection writer = ds.getConnection()) {
+            writer.setAutoCommit(false); // keeps the first build waiting
+            try (Statement s = writer.createStatement()) {
+                s.execute("INSERT INTO pantheon_doc(store, id) VALUES ('lobby:clans', 'open')");
+            }
+            CompletableFuture<String> running =
+                    service.declare(store("lobby:clans", field("lobby", "x", ScalarType.LONG, lv(0)), false));
+            CompletableFuture<String> queued =
+                    service.declare(store("lobby:clans", field("lobby", "y", ScalarType.LONG, lv(0)), false));
+            Thread.sleep(300);
+            service.close();
+            for (CompletableFuture<String> f : List.of(running, queued)) {
+                assertThatThrownBy(() -> f.get(3, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
+            }
+            writer.rollback();
+        }
+    }
+
     static String explain(String sql) throws SQLException {
         StringBuilder plan = new StringBuilder();
         try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
@@ -252,10 +306,11 @@ class IndexServiceTest {
 
         QuerySpec spec = QuerySpec.newBuilder().setLimit(10)
                 .addSort(Sort.newBuilder().setField(coins).setDescending(true)).build();
-        String plan = explain(ReadService.playerQuerySql(spec, 10).sql());
-        // E9: ORDER BY mixes p_economy (expression) and p0.player (tie-break) over a LEFT JOIN, so Postgres cannot
-        // deliver the order from the index (Sort node stays); it does use the index to read the namespace rows.
-        assertThat(plan).contains("pantheon_player_economy_coins");
+        // E9's query from the pantheon row over a LEFT JOIN cannot take its order from the index (#11)...
+        assertThat(explain(ReadService.playerQuerySql(spec, 10).sql())).contains("Sort Key");
+        // ...the ranking query reads the namespace rows in index order and sorts nothing
+        String plan = explain(ReadService.rankedPlayerQuerySql(spec, 10).sql());
+        assertThat(plan).contains("Index Scan using pantheon_player_economy_coins").doesNotContain("Sort");
     }
 
     @Test

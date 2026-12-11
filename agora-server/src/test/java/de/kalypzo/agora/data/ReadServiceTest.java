@@ -367,23 +367,39 @@ class ReadServiceTest {
     /**
      * #11: a ranking by one field DESC is read from the field's namespace rows in index order; players without such a
      * row (E9: they rank with the default) only come in when the page reaches the default. Every result must equal
-     * that of the E9 query ({@link ReadService#playerQuerySql}), which stays the fallback.
+     * that of the E9 query ({@link ReadService#playerQuerySql}), which stays the fallback. Covers LONG with and
+     * without default, STRING ({@code COLLATE "C"}), DOUBLE (incl. -0.0), BOOLEAN, explicit JSON nulls, conditions on
+     * another namespace, on the sort field and on the pantheon row.
      */
     @Test
     void rankingEqualsE9QueryForEveryShape() throws Exception {
         FieldSpec gems = FieldSpec.newBuilder().setNamespace("economy").setName("gems").setType(ScalarType.LONG).build();
         FieldSpec title = FieldSpec.newBuilder().setNamespace("economy").setName("title").setType(ScalarType.STRING)
                 .setDefaultValue(sv("m")).build();
+        FieldSpec rate = FieldSpec.newBuilder().setNamespace("economy").setName("rate").setType(ScalarType.DOUBLE)
+                .setDefaultValue(Value.newBuilder().setDoubleValue(0.5)).build();
+        FieldSpec vip = FieldSpec.newBuilder().setNamespace("economy").setName("vip").setType(ScalarType.BOOLEAN)
+                .setDefaultValue(Value.newBuilder().setBoolValue(false)).build();
+        Condition named = Condition.newBuilder().setField(NAME).setPredicate(Predicate.newBuilder().setExists(true))
+                .build();
         java.util.Random random = new java.util.Random(11);
+        String[] rates = {"0.25", "0.5", "1.5", "-0.0", "null"};
         String[] titles = {"a", "M", "m", "z", "mm"};
         for (int i = 0; i < 80; i++) {
             UUID p = UUID.randomUUID();
-            if (i % 9 != 0) player(p, "pantheon", "{\"name\":\"n" + i + "\"}"); // a few without pantheon row
+            // a few without pantheon row, a few without name
+            if (i % 9 != 0) player(p, "pantheon", i % 7 == 0 ? "{}" : "{\"name\":\"n" + i + "\"}");
             if (i % 4 != 0) {
                 StringBuilder json = new StringBuilder("{");
                 // above, at and below the default 0; sometimes absent
                 if (random.nextInt(5) > 0) json.append("\"coins\":").append(random.nextInt(5) - 1).append(',');
-                if (random.nextBoolean()) json.append("\"gems\":").append(random.nextInt(4)).append(',');
+                if (random.nextBoolean()) {
+                    // an explicit JSON null counts as absent
+                    int g = random.nextInt(5);
+                    json.append("\"gems\":").append(g == 4 ? "null" : String.valueOf(g)).append(',');
+                }
+                if (random.nextBoolean()) json.append("\"rate\":").append(rates[random.nextInt(rates.length)]).append(',');
+                if (random.nextBoolean()) json.append("\"vip\":").append(random.nextBoolean()).append(',');
                 if (random.nextBoolean()) json.append("\"title\":\"").append(titles[random.nextInt(titles.length)])
                         .append("\",");
                 if (json.length() > 1) json.setLength(json.length() - 1);
@@ -394,8 +410,9 @@ class ReadServiceTest {
 
         int fastPathTaken = 0;
         int checked = 0;
-        for (FieldSpec sortBy : List.of(COINS, gems, title)) {
-            for (List<Condition> where : List.of(List.<Condition>of(), List.of(gte(LEVEL, 2)), List.of(gte(COINS, 1)))) {
+        for (FieldSpec sortBy : List.of(COINS, gems, title, rate, vip)) {
+            for (List<Condition> where : List.of(
+                    List.<Condition>of(), List.of(gte(LEVEL, 2)), List.of(gte(COINS, 1)), List.of(named))) {
                 for (int limit : new int[] {1, 3, 10, 70}) {
                     for (int offset : new int[] {0, 2, 25}) {
                         QuerySpec spec = QuerySpec.newBuilder().addAllWhere(where).addSort(desc(sortBy))
@@ -412,7 +429,7 @@ class ReadServiceTest {
                 }
             }
         }
-        assertThat(checked).isEqualTo(108);
+        assertThat(checked).isEqualTo(240);
         // the data must exercise the index path too, not only the fallback
         assertThat(fastPathTaken).isGreaterThan(10);
     }

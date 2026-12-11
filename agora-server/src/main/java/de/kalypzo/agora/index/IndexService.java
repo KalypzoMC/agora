@@ -9,6 +9,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -52,6 +53,15 @@ public final class IndexService {
     public void close() {
         checks.shutdownNow();
         builds.shutdownNow();
+        // queued builds are dropped: answer their declarations instead of leaving them open
+        List<CompletableFuture<String>> open;
+        synchronized (this) {
+            open = List.copyOf(inFlight.values());
+            inFlight.clear();
+        }
+        for (CompletableFuture<String> f : open) {
+            f.completeExceptionally(new IllegalStateException("index service closed"));
+        }
     }
 
     private static ThreadFactory daemon(String name) {

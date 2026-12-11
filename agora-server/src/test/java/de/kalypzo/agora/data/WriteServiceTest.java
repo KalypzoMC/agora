@@ -650,6 +650,33 @@ class WriteServiceTest {
     }
 
     @Test
+    void replayOfCreateThatWouldViolateAUniqueIndexReturnsStoredResult() throws Exception {
+        String k = key();
+        CreateResponse first = create(k, "c1", "owner", sv("steve"));
+        assertThat(delete(key(), "c1")).isTrue();
+        create(key(), "c2", "owner", sv("steve")); // the owner is taken by another document now
+
+        assertThat(create(k, "c1", "owner", sv("steve"))).isEqualTo(first);
+        assertThat(count("SELECT count(*) FROM pantheon_doc WHERE id = 'c1'")).isZero();
+    }
+
+    @Test
+    void replayOfTransferWithoutFundsReturnsStoredResult() {
+        UUID a = UUID.randomUUID();
+        UUID b = UUID.randomUUID();
+        applyNow(player(a), set(COINS, lv(100)));
+        String k = key();
+        TransferResponse first = transfer(k, player(a), player(b), COINS, 40);
+        applyNow(player(a), set(COINS, lv(0)));
+        published.clear();
+
+        assertThat(transfer(k, player(a), player(b), COINS, 40)).isEqualTo(first);
+        assertThat(coins(a)).isZero();
+        assertThat(coins(b)).isEqualTo(40);
+        assertThat(published).isEmpty();
+    }
+
+    @Test
     void concurrentSameKeyWithdrawThatFitsOnceSucceedsForAll() throws Exception {
         UUID p = UUID.randomUUID();
         applyNow(player(p), set(COINS, lv(60)));

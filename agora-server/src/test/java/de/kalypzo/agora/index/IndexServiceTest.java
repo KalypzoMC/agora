@@ -242,6 +242,27 @@ class IndexServiceTest {
         assertThat(name(blocked)).isEqualTo("pantheon_doc_lobby_clans_y");
     }
 
+    /** Builds queued behind a running one are dropped on close; their declarations still get an answer. */
+    @Test
+    void closeAnswersQueuedDeclarations() throws Exception {
+        try (Connection writer = ds.getConnection()) {
+            writer.setAutoCommit(false); // keeps the first build waiting
+            try (Statement s = writer.createStatement()) {
+                s.execute("INSERT INTO pantheon_doc(store, id) VALUES ('lobby:clans', 'open')");
+            }
+            CompletableFuture<String> running =
+                    service.declare(store("lobby:clans", field("lobby", "x", ScalarType.LONG, lv(0)), false));
+            CompletableFuture<String> queued =
+                    service.declare(store("lobby:clans", field("lobby", "y", ScalarType.LONG, lv(0)), false));
+            Thread.sleep(300);
+            service.close();
+            for (CompletableFuture<String> f : List.of(running, queued)) {
+                assertThatThrownBy(() -> f.get(3, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
+            }
+            writer.rollback();
+        }
+    }
+
     static String explain(String sql) throws SQLException {
         StringBuilder plan = new StringBuilder();
         try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {

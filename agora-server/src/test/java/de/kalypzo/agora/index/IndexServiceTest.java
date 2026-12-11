@@ -209,6 +209,39 @@ class IndexServiceTest {
         assertThat(strings("SELECT 1 FROM pantheon_index")).hasSize(1);
     }
 
+    /** #23: two CONCURRENTLY builds on one table wait for each other and Postgres aborts one as a deadlock. */
+    @Test
+    void concurrentDeclarationsOnOneTableBothReady() throws Exception {
+        exec("INSERT INTO pantheon_doc(store, id, data) SELECT 'lobby:clans', g::text, "
+                + "jsonb_build_object('x', g, 'y', g % 97) FROM generate_series(1, 200000) g");
+        CompletableFuture<String> x = service.declare(store("lobby:clans", field("lobby", "x", ScalarType.LONG, lv(0)), false));
+        CompletableFuture<String> y = service.declare(store("lobby:clans", field("lobby", "y", ScalarType.LONG, lv(0)), false));
+        assertThat(name(x)).isEqualTo("pantheon_doc_lobby_clans_x");
+        assertThat(name(y)).isEqualTo("pantheon_doc_lobby_clans_y");
+        assertThat(strings("SELECT status FROM pantheon_index ORDER BY name")).containsExactly("ready", "ready");
+    }
+
+    /** #23: builds run one at a time, but a declaration of a ready index does not queue behind a running build. */
+    @Test
+    void readyIndexAnswersWhileAnotherBuildWaits() throws Exception {
+        IndexDeclaration ready = store("lobby:clans", field("lobby", "x", ScalarType.LONG, lv(0)), false);
+        name(service.declare(ready));
+        CompletableFuture<String> blocked;
+        try (Connection writer = ds.getConnection()) {
+            // an open writing transaction: CREATE INDEX CONCURRENTLY waits for it before it can finish
+            writer.setAutoCommit(false);
+            try (Statement s = writer.createStatement()) {
+                s.execute("INSERT INTO pantheon_doc(store, id) VALUES ('lobby:clans', 'open')");
+            }
+            blocked = service.declare(store("lobby:clans", field("lobby", "y", ScalarType.LONG, lv(0)), false));
+            Thread.sleep(300); // let the build start and wait
+            assertThat(blocked).isNotDone();
+            assertThat(service.declare(ready).get(3, TimeUnit.SECONDS)).isEqualTo("pantheon_doc_lobby_clans_x");
+            writer.rollback();
+        }
+        assertThat(name(blocked)).isEqualTo("pantheon_doc_lobby_clans_y");
+    }
+
     static String explain(String sql) throws SQLException {
         StringBuilder plan = new StringBuilder();
         try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {

@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,7 +22,8 @@ import org.slf4j.LoggerFactory;
  * Declared expression indexes (agora.md §5 Indizes, §7 Indizes). Each index is built once with
  * {@code CREATE INDEX CONCURRENTLY} on an autocommit connection; the state lives in {@code pantheon_index}
  * ({@code pending} -> {@code ready} | {@code failed}). A failed index is dropped and retried on the next declaration
- * (E21); an index that is {@code ready} is not touched. Concurrent declarations of one name share a future.
+ * (E21); an index that is {@code ready} is not touched. Concurrent declarations of one name share a future. Builds
+ * run one at a time; the ready check does not wait for them (#23).
  *
  * <p>The index expression is {@link FieldExpr#read} with no alias, textually the same as in queries (R4); unique
  * indexes leave out the default (R43).
@@ -32,11 +34,14 @@ public final class IndexService {
     private static final String UNIQUE_VIOLATION = "23505";
 
     private final DataSource ds;
-    private final ExecutorService executor = Executors.newFixedThreadPool(4, r -> {
-        Thread t = new Thread(r, "agora-index");
-        t.setDaemon(true);
-        return t;
-    });
+    /** Checks whether a declared index is already ready; parallel, so a ready index never waits for a build. */
+    private final ExecutorService checks = Executors.newFixedThreadPool(4, daemon("agora-index"));
+    /**
+     * Builds one index at a time (#23): two {@code CREATE INDEX CONCURRENTLY} on one table wait for each other and
+     * Postgres aborts one as a deadlock; every store shares {@code pantheon_doc}, every player field
+     * {@code pantheon_player}.
+     */
+    private final ExecutorService builds = Executors.newSingleThreadExecutor(daemon("agora-index-build"));
     private final Map<String, CompletableFuture<String>> inFlight = new HashMap<>();
 
     public IndexService(DataSource ds) {
@@ -45,7 +50,16 @@ public final class IndexService {
 
     /** Stops accepting builds; a running {@code CREATE INDEX} is interrupted. */
     public void close() {
-        executor.shutdownNow();
+        checks.shutdownNow();
+        builds.shutdownNow();
+    }
+
+    private static ThreadFactory daemon(String name) {
+        return r -> {
+            Thread t = new Thread(r, name);
+            t.setDaemon(true);
+            return t;
+        };
     }
 
     /**
@@ -59,10 +73,20 @@ public final class IndexService {
         if (running != null) return running;
         CompletableFuture<String> future = new CompletableFuture<>();
         inFlight.put(name, future);
-        executor.execute(() -> {
+        checks.execute(() -> {
             try {
-                build(name, definition);
-                finish(name, future, null);
+                if (isReady(name, definition)) {
+                    finish(name, future, null);
+                    return;
+                }
+                builds.execute(() -> {
+                    try {
+                        build(name, definition);
+                        finish(name, future, null);
+                    } catch (Throwable t) {
+                        finish(name, future, t);
+                    }
+                });
             } catch (Throwable t) {
                 finish(name, future, t);
             }
@@ -112,6 +136,13 @@ public final class IndexService {
         String columns = decl.getUnique() ? "((" + expr + "))" : "((" + expr + ") DESC NULLS LAST, " + tieBreak + ")";
         return "CREATE " + (decl.getUnique() ? "UNIQUE " : "") + "INDEX CONCURRENTLY IF NOT EXISTS " + name + " ON "
                 + table + " " + columns + " WHERE " + predicate;
+    }
+
+    private boolean isReady(String name, String definition) throws SQLException {
+        try (Connection c = ds.getConnection()) {
+            String[] current = state(c, name);
+            return current != null && "ready".equals(current[0]) && definition.equals(current[1]);
+        }
     }
 
     private void build(String name, String definition) throws SQLException {

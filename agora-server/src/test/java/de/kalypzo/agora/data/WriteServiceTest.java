@@ -30,6 +30,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -570,6 +572,106 @@ class WriteServiceTest {
         applyNow(player(p), inc(COINS, 5));
         assertThat(stub().apply(req).getApplied()).isTrue();
         assertThat(coins(p)).isZero();
+    }
+
+    /** Counts the statements and commits sent over the connections of a data source: one round trip each. */
+    static final class RoundTrips {
+        final AtomicInteger count = new AtomicInteger();
+        final DataSource ds;
+
+        RoundTrips(DataSource target) {
+            ds = proxy(DataSource.class, target, (m, r) -> m.getName().equals("getConnection")
+                    ? proxy(Connection.class, (Connection) r, (cm, cr) -> {
+                        if (List.of("prepareStatement", "createStatement", "commit").contains(cm.getName())) {
+                            count.incrementAndGet();
+                        }
+                        return cr;
+                    })
+                    : r);
+        }
+
+        @SuppressWarnings("unchecked")
+        static <T> T proxy(Class<T> type, T target, java.util.function.BiFunction<java.lang.reflect.Method, Object, Object> after) {
+            return (T) java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, (p, m, a) -> {
+                try {
+                    return after.apply(m, m.invoke(target, a));
+                } catch (java.lang.reflect.InvocationTargetException e) {
+                    throw e.getCause();
+                }
+            });
+        }
+    }
+
+    /**
+     * #13: the idempotency key is claimed together with its result at the end, and a row without conditions is
+     * upserted: inc is BEGIN+upsert, claim, COMMIT (was claim, insert, update, record, COMMIT).
+     */
+    @Test
+    void writesNeedFewRoundTrips() throws Exception {
+        UUID p = UUID.randomUUID();
+        applyNow(player(p), inc(COINS, 10));
+        RoundTrips trips = new RoundTrips(ds);
+        WriteService writes = new WriteService(trips.ds, ChangePublisher.NOOP);
+
+        assertThat(writes.apply(apply(key(), player(p), inc(COINS, 1))).getApplied()).isTrue();
+        assertThat(trips.count.getAndSet(0)).as("inc on an existing row").isEqualTo(3);
+        assertThat(writes.apply(apply(key(), player(UUID.randomUUID()), inc(COINS, 1))).getApplied()).isTrue();
+        assertThat(trips.count.getAndSet(0)).as("inc on a new row").isEqualTo(3);
+        assertThat(writes.apply(apply(key(), player(p), withdraw(COINS, 1))).getApplied()).isTrue();
+        assertThat(trips.count.getAndSet(0)).as("withdraw (conditional)").isEqualTo(4);
+        assertThat(coins(p)).isEqualTo(10);
+    }
+
+    @Test
+    void replayOfWithdrawThatNoLongerHoldsReturnsStoredSuccess() {
+        UUID p = UUID.randomUUID();
+        applyNow(player(p), set(COINS, lv(10)));
+        ApplyRequest req = apply(key(), player(p), withdraw(COINS, 10));
+        ApplyResponse first = stub().apply(req);
+        published.clear();
+
+        assertThat(first.getApplied()).isTrue();
+        assertThat(stub().apply(req)).isEqualTo(first);
+        assertThat(coins(p)).isZero();
+        assertThat(published).isEmpty();
+    }
+
+    @Test
+    void replayOfIncThatWouldOverflowReturnsStoredResult() {
+        UUID p = UUID.randomUUID();
+        applyNow(player(p), set(COINS, lv(Long.MAX_VALUE - 5)));
+        ApplyRequest req = apply(key(), player(p), inc(COINS, 5));
+        ApplyResponse first = stub().apply(req);
+
+        assertThat(stub().apply(req)).isEqualTo(first);
+        assertThat(coins(p)).isEqualTo(Long.MAX_VALUE);
+        // a new request with the same op does overflow
+        assertThat(code(() -> applyNow(player(p), inc(COINS, 5)))).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+
+    @Test
+    void concurrentSameKeyWithdrawThatFitsOnceSucceedsForAll() throws Exception {
+        UUID p = UUID.randomUUID();
+        applyNow(player(p), set(COINS, lv(60)));
+        published.clear();
+        ApplyRequest req = apply(key(), player(p), withdraw(COINS, 60));
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        try {
+            CountDownLatch go = new CountDownLatch(1);
+            List<Future<ApplyResponse>> results = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                results.add(pool.submit(() -> {
+                    go.await();
+                    return stub().apply(req);
+                }));
+            }
+            go.countDown();
+            for (Future<ApplyResponse> f : results) assertThat(f.get(10, TimeUnit.SECONDS).getApplied()).isTrue();
+            assertThat(coins(p)).isZero();
+            assertThat(published).hasSize(1);
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test

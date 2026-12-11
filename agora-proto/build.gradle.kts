@@ -32,40 +32,8 @@ protobuf {
     }
 }
 
-// Maven Central: -SNAPSHOT versions go to the Central snapshot repository, others are released automatically.
 mavenPublishing {
-    publishToMavenCentral(automaticRelease = true)
-    // Signing needs signingInMemoryKey (~/.gradle/gradle.properties or ORG_GRADLE_PROJECT_* in CI);
-    // without it publishToMavenLocal still works, unsigned.
-    if (providers.gradleProperty("signingInMemoryKey").orNull?.isNotBlank() == true) {
-        signAllPublications()
-    }
-    coordinates("de.kalypzo", "agora-proto", version.toString())
-    pom {
-        name = "agora-proto"
-        description = "Agora gRPC protocol: proto definitions and generated Java stubs."
-        inceptionYear = "2026"
-        url = "https://github.com/KalypzoSolutions/agora"
-        licenses {
-            license {
-                name = "MIT License"
-                url = "https://opensource.org/licenses/MIT"
-                distribution = "repo"
-            }
-        }
-        developers {
-            developer {
-                id = "kalypzo"
-                name = "Kalypzo"
-                url = "https://github.com/KalypzoSolutions"
-            }
-        }
-        scm {
-            url = "https://github.com/KalypzoSolutions/agora"
-            connection = "scm:git:https://github.com/KalypzoSolutions/agora.git"
-            developerConnection = "scm:git:ssh://git@github.com/KalypzoSolutions/agora.git"
-        }
-    }
+    pom { description = "Agora gRPC protocol: proto definitions and generated Java stubs." }
 }
 
 // Generated gRPC/protobuf sources: their Javadoc is not ours to fix.

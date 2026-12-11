@@ -146,13 +146,32 @@ public final class TimelineService {
             return new Query(player, fromMillis, toMillis, exact, prefixes, trace, cursor, id, limit);
         }
 
+        /**
+         * Two branches, each read in {@code id DESC} order from its own index ({@code player} / {@code target}) and
+         * merged, then the {@code with} columns for the page only (#12). {@code (player = ? OR target = ?)} let the
+         * planner, without statistics on a fresh partition, read and sort every entry of the range. The target branch
+         * leaves out the player's own entries, so an entry aimed at its own player comes once.
+         */
         String sql() {
-            StringBuilder sb = new StringBuilder("SELECT id, player, target, trace, server, action, world, x, y, z,"
-                    + " w.w_keys, w.w_types, w.w_values FROM pantheon_audit"
+            String columns = "id, player, target, trace, server, action, world, x, y, z, with_data";
+            String filter = filter();
+            return "SELECT a.id, a.player, a.target, a.trace, a.server, a.action, a.world, a.x, a.y, a.z,"
+                    + " w.w_keys, w.w_types, w.w_values FROM ("
+                    + "(SELECT " + columns + " FROM pantheon_audit WHERE player = ?" + filter
+                    + " ORDER BY id DESC LIMIT " + limit + ")"
+                    + " UNION ALL "
+                    + "(SELECT " + columns + " FROM pantheon_audit WHERE target = ? AND player <> ?" + filter
+                    + " ORDER BY id DESC LIMIT " + limit + ")"
+                    + " ORDER BY id DESC LIMIT " + limit + ") a"
                     + " CROSS JOIN LATERAL (SELECT array_agg(key ORDER BY key) AS w_keys,"
                     + " array_agg(jsonb_typeof(value) ORDER BY key) AS w_types,"
-                    + " array_agg(value #>> '{}' ORDER BY key) AS w_values FROM jsonb_each(with_data)) w"
-                    + " WHERE (player = ? OR target = ?)");
+                    + " array_agg(value #>> '{}' ORDER BY key) AS w_values FROM jsonb_each(a.with_data)) w"
+                    + " ORDER BY a.id DESC";
+        }
+
+        /** The conditions both branches share, starting with " AND"; bound by {@link #bindFilter}. */
+        private String filter() {
+            StringBuilder sb = new StringBuilder();
             // UUID.toString is [0-9a-f-] only: safe as a literal
             if (fromMillis != UNBOUNDED) {
                 sb.append(" AND id >= '").append(UuidV7.lowerBound(Instant.ofEpochMilli(fromMillis))).append("'::uuid");
@@ -166,18 +185,25 @@ public final class TimelineService {
             if (trace != null) sb.append(" AND trace = ?");
             if (cursor != null) sb.append(" AND id < ?");
             if (exclude != null) sb.append(" AND id <> ?");
-            return sb.append(" ORDER BY id DESC LIMIT ").append(limit).toString();
+            return sb.toString();
         }
 
         void bind(Connection c, PreparedStatement ps) throws SQLException {
             int i = 1;
             ps.setObject(i++, player);
+            i = bindFilter(c, ps, i);
             ps.setObject(i++, player);
+            ps.setObject(i++, player);
+            bindFilter(c, ps, i);
+        }
+
+        private int bindFilter(Connection c, PreparedStatement ps, int i) throws SQLException {
             if (!exact.isEmpty()) ps.setArray(i++, c.createArrayOf("text", exact.toArray()));
             if (!prefixes.isEmpty()) ps.setArray(i++, c.createArrayOf("text", prefixes.toArray()));
             if (trace != null) ps.setObject(i++, trace);
             if (cursor != null) ps.setObject(i++, cursor);
             if (exclude != null) ps.setObject(i++, exclude);
+            return i;
         }
     }
 

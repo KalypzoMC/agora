@@ -1,5 +1,5 @@
-# Release: pushing a tag v<version> (e.g. v0.1.0) builds, tests and publishes agora-proto to Maven Central
-# and the agora-server image to ghcr.io/kalypzosolutions/agora (tags <version> and latest).
+# Release: pushing a tag v<version> (e.g. v0.1.0) builds, tests and publishes agora-proto and agora-server to Maven Central
+# and the agora-server image to ghcr.io/kalypzomc/agora (tags <version> and latest).
 # The version comes from the tag (-Pversion overrides gradle.properties); no commit is made.
 name: Release
 

@@ -1,6 +1,6 @@
-# Snapshot: every push to main publishes the current -SNAPSHOT version (gradle.properties) of agora-proto
+# Snapshot: every push to main publishes the current -SNAPSHOT version (gradle.properties) of agora-proto and agora-server
 # to https://central.sonatype.com/repository/maven-snapshots/ and the agora-server image to
-# ghcr.io/kalypzosolutions/agora (tags <version>-SNAPSHOT and sha-<commit>).
+# ghcr.io/kalypzomc/agora (tags <version>-SNAPSHOT and sha-<commit>).
 name: Snapshot
 
 on:

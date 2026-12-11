@@ -1,13 +1,12 @@
 plugins {
     `java-library`
     application
-    `maven-publish`
+    alias(libs.plugins.maven.publish)
     alias(libs.plugins.jib)
 }
 
 java {
     toolchain.languageVersion = JavaLanguageVersion.of(25)
-    withSourcesJar()
 }
 
 application {
@@ -42,11 +41,9 @@ tasks.test {
     useJUnitPlatform()
 }
 
-// Not on Maven Central (it ships as a Docker image); publishToMavenLocal serves Pantheon's integration tests and CI.
-publishing {
-    publications {
-        create<MavenPublication>("maven") { from(components["java"]) }
-    }
+// Also on Maven Central (besides the Docker image), so Pantheon's integration tests can start it in-process.
+mavenPublishing {
+    pom { description = "Agora gRPC server: player data, presence and messaging for Pantheon." }
 }
 
 // Local: jibDockerBuild -> agora:<version>. CI pushes to ghcr.io via -Djib.to.image/-Djib.to.tags.
@@ -60,7 +57,7 @@ jib {
         jvmFlags = listOf("--enable-native-access=ALL-UNNAMED", "-XX:MaxRAMPercentage=75")
         // source links the ghcr.io package to the repository; title/description/version replace the base image's.
         labels = mapOf(
-            "org.opencontainers.image.source" to "https://github.com/KalypzoSolutions/agora",
+            "org.opencontainers.image.source" to "https://github.com/KalypzoMC/agora",
             "org.opencontainers.image.title" to "agora",
             "org.opencontainers.image.description" to "Agora gRPC server: player data, presence and messaging for Pantheon.",
             "org.opencontainers.image.version" to project.version.toString(),

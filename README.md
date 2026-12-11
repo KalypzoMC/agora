@@ -5,14 +5,14 @@ gRPC-Microservice, mit dem Pantheon Spielerdaten, Presence und Nachrichten austa
 Module: `agora-proto` (Proto und generierte Stubs), `agora-server` (Server).
 
 ```
-./gradlew build publishToMavenLocal
+./gradlew build
 ```
 
 ## Veröffentlichung
 
-`agora-proto` liegt auf Maven Central als `de.kalypzo:agora-proto`. `agora-server` kommt nicht nach Maven Central,
-sondern als Image nach `ghcr.io/kalypzosolutions/agora`; `publishToMavenLocal` stellt ihn für Pantheons
-Integrationstests bereit.
+`agora-proto` und `agora-server` liegen auf Maven Central als `de.kalypzo:agora-proto` und `de.kalypzo:agora-server`
+(Snapshots im Central-Snapshot-Repository); Pantheons Integrationstests brauchen kein `publishToMavenLocal` mehr.
+Der Server kommt zusätzlich als Image nach `ghcr.io/kalypzomc/agora`.
 
 - **Release:** Tag `v<version>` pushen (z. B. `git tag v0.1.0 && git push origin v0.1.0`). Der Workflow
   `release.yml` baut mit `-Pversion=<version>`, gibt automatisch auf Central frei und pusht das Image mit den Tags
@@ -32,7 +32,7 @@ Integrationstests bereit.
 ```
 docker run -p 9090:9090 -v ./tokens:/etc/agora/tokens:ro \
   -e AGORA_DB_URL=jdbc:postgresql://db:5432/agora -e AGORA_DB_USER=... -e AGORA_DB_PASSWORD=... \
-  -e AGORA_TOKENS_FILE=/etc/agora/tokens ghcr.io/kalypzosolutions/agora:<version>
+  -e AGORA_TOKENS_FILE=/etc/agora/tokens ghcr.io/kalypzomc/agora:<version>
 ```
 
 Image bauen: `./gradlew :agora-server:jibDockerBuild` (Basis `eclipse-temurin:25-jre`, Image `agora:<version>`).

@@ -285,10 +285,11 @@ class IndexServiceTest {
 
         QuerySpec spec = QuerySpec.newBuilder().setLimit(10)
                 .addSort(Sort.newBuilder().setField(coins).setDescending(true)).build();
-        String plan = explain(ReadService.playerQuerySql(spec, 10).sql());
-        // E9: ORDER BY mixes p_economy (expression) and p0.player (tie-break) over a LEFT JOIN, so Postgres cannot
-        // deliver the order from the index (Sort node stays); it does use the index to read the namespace rows.
-        assertThat(plan).contains("pantheon_player_economy_coins");
+        // E9's query from the pantheon row over a LEFT JOIN cannot take its order from the index (#11)...
+        assertThat(explain(ReadService.playerQuerySql(spec, 10).sql())).contains("Sort Key");
+        // ...the ranking query reads the namespace rows in index order and sorts nothing
+        String plan = explain(ReadService.rankedPlayerQuerySql(spec, 10).sql());
+        assertThat(plan).contains("Index Scan using pantheon_player_economy_coins").doesNotContain("Sort");
     }
 
     @Test

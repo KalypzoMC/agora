@@ -29,6 +29,19 @@ public final class FieldExpr {
         return typed(SqlFragment.of("(" + data + "->>'" + name + "')"), f);
     }
 
+    /**
+     * Whether the field's value sorts strictly ahead of its default in {@code DESC NULLS LAST} order:
+     * {@code (<read>) > <default>}, or {@code (<read>) IS NOT NULL} without a default. A row that lacks the field, or
+     * a player without the row, has exactly the default, so it is never ahead.
+     */
+    public static SqlFragment aheadOfDefault(String alias, FieldSpec f) {
+        SqlFragment value = read(alias, f);
+        boolean noDefault = !f.hasDefaultValue() || Values.isNull(f.getDefaultValue());
+        return SqlFragment.concat(SqlFragment.of("("), value, SqlFragment.of(noDefault
+                ? ") IS NOT NULL"
+                : ") > " + SqlLiteral.typed(f.getDefaultValue(), f.getType())));
+    }
+
     /** {@code text} (an SQL text expression) cast to the field's type, with default and, for STRING, collation. */
     static SqlFragment typed(SqlFragment text, FieldSpec f) {
         String cast = switch (f.getType()) {

@@ -63,6 +63,19 @@ offenes `ConnectPlayer`.
 Eine Zeile `node_id=token`, `#` beginnt einen Kommentar. Nodes senden `x-agora-node: <node_id>` und
 `authorization: Bearer <token>`. Der Health-Service (`grpc.health.v1`) braucht keine Authentifizierung.
 
+Für dynamisch erzeugte Server (SimpleCloud, Pterodactyl) gilt eine Zeile `prefix*=token` für jede Node-ID mit diesem
+Anfang, z. B. `proxy-*=...` oder `lobby-*=...`. Ein exakter Eintrag hat Vorrang vor jedem Muster, unter mehreren
+passenden Mustern gilt das längste. `*` ist nur am Ende erlaubt; `*=token` allein gilt für alle Nodes. Wer einen
+Muster-Token kennt, kann jede passende ID annehmen und den echten Node damit verdrängen (`ABORTED replaced`).
+
+```
+# feste Nodes
+pantebex=...
+# alle dynamischen Proxys und Lobbys
+proxy-*=...
+lobby-*=...
+```
+
 ### Shutdown
 
 SIGTERM/SIGINT: Health `NOT_SERVING`, alle Node-Streams enden mit `UNAVAILABLE` (die Nodes verbinden sich neu, ohne
